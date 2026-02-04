@@ -28,6 +28,7 @@ require_once PWL_PLUGIN_DIR . 'includes/class-utils.php';
 require_once PWL_PLUGIN_DIR . 'includes/class-bootstrap.php';
 require_once PWL_PLUGIN_DIR . 'includes/class-admin.php';
 require_once PWL_PLUGIN_DIR . 'includes/class-import.php';
+require_once PWL_PLUGIN_DIR . 'includes/class-export.php';
 require_once PWL_PLUGIN_DIR . 'includes/class-metabox.php';
 require_once PWL_PLUGIN_DIR . 'includes/class-list-columns.php';
 

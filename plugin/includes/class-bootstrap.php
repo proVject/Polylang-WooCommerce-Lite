@@ -23,6 +23,7 @@ final class Bootstrap
         if (is_admin()) {
             Admin::init();
             Import::init();
+            Export::init();
             Metabox::init();
             List_Columns::init();
         } else {
