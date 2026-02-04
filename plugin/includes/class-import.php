@@ -8,12 +8,15 @@ if (!defined('ABSPATH')) {
 final class Import
 {
     private static bool $is_importing = false;
+    private static bool $import_completed = false;
     private static string $current_row_lang = '';
     private static array $row_lang_by_sku = [];
     private static array $sku_lang_cache = [];
     private static array $sku_ids_cache = [];
     private static array $imported_rows = [];
     private static array $skip_by_sku = [];
+    private static array $import_registry = [];
+    private static array $link_stats = [];
 
     public static function init(): void
     {
@@ -25,6 +28,7 @@ final class Import
         add_filter('wp', [__CLASS__, 'disable_sku_filters_outside_ajax']);
         add_filter('woocommerce_product_importer_parsed_data', [__CLASS__, 'capture_language_from_csv'], 10, 2);
         add_action('woocommerce_product_import_inserted_product_object', [__CLASS__, 'assign_language_to_product'], 10, 3);
+        add_action('admin_notices', [__CLASS__, 'render_import_notice']);
         // Import logic is handled in parsed data + inserted hooks.
         add_action('init', [__CLASS__, 'register_shutdown_logger']);
     }
@@ -95,6 +99,9 @@ final class Import
             }
 
             self::$row_lang_by_sku[$sku] = $data['_pwl_language'];
+            if (!isset(self::$import_registry[$sku])) {
+                self::$import_registry[$sku] = [];
+            }
         }
 
         Utils::log(sprintf('[PWL Import] Parsed row | csv_language=%s | mapped=%s', (string) $raw, (string) $data['_pwl_language']));
@@ -104,12 +111,23 @@ final class Import
     public static function log_before_import($importer): void
     {
         self::$is_importing = true;
+        self::$import_completed = false;
+        self::$import_registry = [];
+        self::$link_stats = [
+            'linked' => 0,
+            'missing' => 0,
+            'duplicate' => 0,
+            'missing_skus' => [],
+            'duplicate_skus' => [],
+        ];
         Utils::log('[PWL Import] Import started');
     }
 
     public static function log_after_import($importer): void
     {
+        self::$import_completed = true;
         self::process_imported_rows();
+        self::store_link_notice();
         Utils::log('[PWL Import] Import finished');
         self::$is_importing = false;
         self::$row_lang_by_sku = [];
@@ -117,6 +135,7 @@ final class Import
         self::$sku_ids_cache = [];
         self::$imported_rows = [];
         self::$skip_by_sku = [];
+        self::$import_registry = [];
     }
 
     public static function assign_language_to_product($product, array $data, $importer = null): void
@@ -208,10 +227,20 @@ final class Import
             }
         }
 
-        if ($sku !== '') {
+        $registry_sku = $sku;
+        if ($original_sku !== '') {
+            $registry_sku = $original_sku;
+        }
+
+        if ($registry_sku !== '') {
+            if (!isset(self::$import_registry[$registry_sku])) {
+                self::$import_registry[$registry_sku] = [];
+            }
+            self::$import_registry[$registry_sku][] = $product_id;
+
             self::$imported_rows[] = [
                 'product_id' => $product_id,
-                'sku' => $sku,
+                'sku' => $registry_sku,
                 'lang' => $lang,
                 'update_existing' => $update_existing,
             ];
@@ -248,6 +277,15 @@ final class Import
             );
             Utils::log($message);
         });
+
+        register_shutdown_function(static function () {
+            if (self::$is_importing && !self::$import_completed) {
+                self::process_imported_rows();
+                self::store_link_notice();
+                self::$is_importing = false;
+                self::$import_completed = true;
+            }
+        });
     }
 
     public static function disable_sku_filters_outside_ajax(): void
@@ -261,94 +299,111 @@ final class Import
 
     private static function process_imported_rows(): void
     {
-        if (empty(self::$imported_rows)) {
-            Utils::log('[PWL Import] No imported rows to process');
+        if (!Utils::is_polylang_active()) {
+            Utils::log('[PWL Import] Polylang inactive, skip linking');
             return;
         }
-        Utils::log(sprintf('[PWL Import] Post-process started | rows=%d', count(self::$imported_rows)));
 
-        foreach (self::$imported_rows as $index => $row) {
-            $sku = $row['sku'] ?? '';
-            $product_id = (int) ($row['product_id'] ?? 0);
-            if ($product_id > 0 && is_string($sku) && str_contains($sku, '__pwl__')) {
-                $parts = explode('__pwl__', $sku, 2);
-                $original = trim($parts[0] ?? '');
-                if ($original !== '') {
-                    update_post_meta($product_id, '_sku', $original);
-                    if (function_exists('wc_update_product_lookup_tables')) {
-                        wc_update_product_lookup_tables($product_id);
-                    }
-                    self::$imported_rows[$index]['sku'] = $original;
-                    Utils::log(sprintf('[PWL Import] Restored SKU in post-process | product_id=%d | sku=%s', $product_id, $original));
-                }
-            }
+        if (empty(self::$import_registry)) {
+            Utils::log('[PWL Import] No imported SKUs to process');
+            return;
         }
 
-        $grouped = [];
-        foreach (self::$imported_rows as $row) {
-            $sku = $row['sku'];
-            $grouped[$sku][] = $row;
+        Utils::log(sprintf('[PWL Import] Linking pass start | sku_count=%d', count(self::$import_registry)));
+
+        $link_langs = self::get_link_languages();
+        if (count($link_langs) < 2) {
+            Utils::log('[PWL Import] Link languages not available, skip linking');
+            return;
         }
 
-        foreach ($grouped as $sku => $rows) {
-            $all_ids = self::get_product_ids_by_sku($sku);
-            if (empty($all_ids)) {
-                Utils::log(sprintf('[PWL Import] No products found by SKU in post-process | sku=%s', $sku));
+        foreach (array_keys(self::$import_registry) as $sku) {
+            $ids = self::get_product_ids_by_sku($sku);
+            if (empty($ids)) {
                 continue;
             }
 
             $by_lang = [];
-            foreach ($all_ids as $id) {
+            foreach ($ids as $id) {
                 $lang = pll_get_post_language((int) $id, 'slug');
-                if (is_string($lang) && $lang !== '') {
+                if (is_string($lang) && $lang !== '' && in_array($lang, $link_langs, true)) {
                     $by_lang[$lang][] = (int) $id;
                 }
             }
 
-            // Deduplicate within same language when update_existing = false
-            foreach ($rows as $row) {
-                if ($row['update_existing']) {
-                    continue;
-                }
-                $lang = $row['lang'];
-                if (!isset($by_lang[$lang]) || count($by_lang[$lang]) <= 1) {
-                    continue;
-                }
-                $imported_id = (int) $row['product_id'];
-                $keep_id = $by_lang[$lang][0];
-                if ($keep_id !== $imported_id) {
-                    wp_trash_post($imported_id);
-                    Utils::log(sprintf('[PWL Import] Duplicate SKU+language, trashed imported | product_id=%d | sku=%s | lang=%s', $imported_id, $sku, $lang));
-                }
-            }
-
-            // Link translations by SKU
-            $default_lang = Utils::get_default_language();
-            $target_id = 0;
-            if ($default_lang !== '' && isset($by_lang[$default_lang])) {
-                $target_id = (int) $by_lang[$default_lang][0];
-            }
-            if ($target_id === 0) {
-                $first_lang = array_key_first($by_lang);
-                if ($first_lang !== null) {
-                    $target_id = (int) $by_lang[$first_lang][0];
-                }
-            }
-            if ($target_id <= 0) {
+            if (empty($by_lang)) {
+                Utils::log(sprintf('[PWL Import] Link skipped (no matching languages) | sku=%s', $sku));
                 continue;
             }
 
-            $translations = pll_get_post_translations($target_id);
-            if (!is_array($translations)) {
-                $translations = [];
+            $lang_summary = [];
+            foreach ($by_lang as $lang => $lang_ids) {
+                $lang_summary[] = $lang . ':' . count($lang_ids);
+            }
+            Utils::log(sprintf('[PWL Import] Link inspect | sku=%s | langs=%s', $sku, implode(',', $lang_summary)));
+
+            $missing = false;
+            $duplicates = false;
+            foreach ($by_lang as $lang => $lang_ids) {
+                if (count($lang_ids) > 1) {
+                    $duplicates = true;
+                }
             }
 
-            foreach ($by_lang as $lang => $ids) {
-                $translations[$lang] = (int) $ids[0];
+            if ($duplicates) {
+                self::$link_stats['duplicate']++;
+                self::$link_stats['duplicate_skus'][] = $sku;
+                Utils::log(sprintf('[PWL Import] Link skipped (duplicate SKU per language) | sku=%s', $sku));
+                continue;
+            }
+
+            if (count($by_lang) < 2) {
+                $missing = true;
+            }
+
+            if ($missing) {
+                self::$link_stats['missing']++;
+                self::$link_stats['missing_skus'][] = $sku;
+                Utils::log(sprintf('[PWL Import] Link skipped (missing language) | sku=%s', $sku));
+                continue;
+            }
+
+            $translations = [];
+            foreach ($by_lang as $lang => $lang_ids) {
+                $id = (int) $lang_ids[0];
+                if ($id > 0) {
+                    $translations[$lang] = $id;
+                }
+            }
+
+            if (count($translations) < 2) {
+                self::$link_stats['missing']++;
+                self::$link_stats['missing_skus'][] = $sku;
+                Utils::log(sprintf('[PWL Import] Link skipped (missing language) | sku=%s', $sku));
+                continue;
+            }
+
+            $first_id = reset($translations);
+            $current = pll_get_post_translations((int) $first_id);
+            $already_linked = true;
+            if (!is_array($current)) {
+                $already_linked = false;
+            } else {
+                foreach ($translations as $lang => $id) {
+                    if (!isset($current[$lang]) || (int) $current[$lang] !== (int) $id) {
+                        $already_linked = false;
+                        break;
+                    }
+                }
+            }
+
+            if ($already_linked) {
+                continue;
             }
 
             pll_save_post_translations($translations);
-            Utils::log(sprintf('[PWL Import] Linked translations by SKU | sku=%s | target_id=%d', $sku, $target_id));
+            self::$link_stats['linked']++;
+            Utils::log(sprintf('[PWL Import] Linked translations | sku=%s | languages=%s', $sku, implode(',', array_keys($translations))));
         }
     }
 
@@ -445,7 +500,7 @@ final class Import
             "SELECT p.ID FROM {$wpdb->posts} AS p
             INNER JOIN {$wpdb->postmeta} AS m ON p.ID = m.post_id
             WHERE m.meta_key = '_sku' AND m.meta_value = %s
-            AND p.post_type IN ('product','product_variation')
+            AND p.post_type = 'product'
             AND p.post_status != 'trash'",
             $sku
         );
@@ -477,85 +532,71 @@ final class Import
         return 0;
     }
 
-    private static function maybe_link_by_sku($product, string $current_lang): void
+    public static function is_importing(): bool
     {
-        if (!is_object($product) || !method_exists($product, 'get_id') || !method_exists($product, 'get_sku')) {
-            return;
-        }
-
-        $product_id = (int) $product->get_id();
-        $sku = trim((string) $product->get_sku());
-        if ($sku === '') {
-            Utils::log(sprintf('[PWL Import] No SKU, skip linking | product_id=%d', $product_id));
-            return;
-        }
-
-        $matches = wc_get_products([
-            'limit' => -1,
-            'return' => 'ids',
-            'sku' => $sku,
-            'status' => ['publish', 'draft', 'pending', 'private'],
-        ]);
-
-        if (!is_array($matches)) {
-            $matches = [];
-        }
-
-        $matches = array_values(array_filter(array_map('intval', $matches), static function ($id) use ($product_id) {
-            return $id > 0 && $id !== $product_id;
-        }));
-
-        if (count($matches) === 0) {
-            Utils::log(sprintf('[PWL Import] No other products with same SKU, skip linking | product_id=%d | sku=%s', $product_id, $sku));
-            return;
-        }
-
-        $default_lang = Utils::get_default_language();
-        $target_id = 0;
-
-        if ($default_lang !== '') {
-            foreach ($matches as $candidate_id) {
-                $candidate_lang = pll_get_post_language($candidate_id, 'slug');
-                if ($candidate_lang === $default_lang) {
-                    $target_id = (int) $candidate_id;
-                    break;
-                }
-            }
-        }
-
-        if ($target_id === 0) {
-            $target_id = (int) $matches[0];
-        }
-
-        if ($target_id <= 0) {
-            return;
-        }
-
-        $target_lang = pll_get_post_language($target_id, 'slug');
-        if (!is_string($target_lang) || $target_lang === '') {
-            if ($default_lang !== '') {
-                pll_set_post_language($target_id, $default_lang);
-                $target_lang = $default_lang;
-            }
-        }
-
-        if ($target_lang === '' || $target_lang === $current_lang) {
-            Utils::log(sprintf('[PWL Import] Target language missing or same as current, skip linking | product_id=%d | target_id=%d', $product_id, $target_id));
-            return;
-        }
-
-        $translations = pll_get_post_translations($target_id);
-        if (!is_array($translations)) {
-            $translations = [];
-        }
-        if (isset($translations[$current_lang]) && (int) $translations[$current_lang] !== $product_id) {
-            Utils::log(sprintf('[PWL Import] Translation for language already exists, skip linking | product_id=%d | target_id=%d | lang=%s', $product_id, $target_id, $current_lang));
-            return;
-        }
-        $translations[$target_lang] = $target_id;
-        $translations[$current_lang] = $product_id;
-
-        pll_save_post_translations($translations);
-        Utils::log(sprintf('[PWL Import] Linked by SKU | product_id=%d | target_id=%d | sku=%s', $product_id, $target_id, $sku));
+        return self::$is_importing;
     }
+
+    private static function get_link_languages(): array
+    {
+        $available = Utils::get_languages();
+        $link_langs = apply_filters('pwl_link_languages', $available);
+        if (!is_array($link_langs) || empty($link_langs)) {
+            $link_langs = $available;
+        }
+        $link_langs = array_values(array_unique(array_filter($link_langs, 'is_string')));
+        $filtered = array_values(array_intersect($link_langs, $available));
+        if (count($filtered) < 2) {
+            return [];
+        }
+        return $filtered;
+    }
+
+    private static function store_link_notice(): void
+    {
+        if (empty(self::$link_stats)) {
+            return;
+        }
+
+        $notice = [
+            'linked' => self::$link_stats['linked'] ?? 0,
+            'missing' => self::$link_stats['missing'] ?? 0,
+            'duplicate' => self::$link_stats['duplicate'] ?? 0,
+            'missing_skus' => self::$link_stats['missing_skus'] ?? [],
+            'duplicate_skus' => self::$link_stats['duplicate_skus'] ?? [],
+        ];
+
+        set_transient('pwl_import_link_notice', $notice, 2 * MINUTE_IN_SECONDS);
+        self::$link_stats = [];
+    }
+
+    public static function render_import_notice(): void
+    {
+        if (!current_user_can('manage_woocommerce')) {
+            return;
+        }
+
+        $notice = get_transient('pwl_import_link_notice');
+        if (!$notice || !is_array($notice)) {
+            return;
+        }
+        delete_transient('pwl_import_link_notice');
+
+        $linked = (int) ($notice['linked'] ?? 0);
+        $missing = (int) ($notice['missing'] ?? 0);
+        $duplicate = (int) ($notice['duplicate'] ?? 0);
+        $missing_skus = array_slice((array) ($notice['missing_skus'] ?? []), 0, 5);
+        $duplicate_skus = array_slice((array) ($notice['duplicate_skus'] ?? []), 0, 5);
+
+        echo '<div class="notice notice-info"><p>';
+        echo esc_html(sprintf(__('Polylang Woo Lite: Linked SKUs: %d. Missing languages: %d. Duplicates: %d.', PWL_TEXT_DOMAIN), $linked, $missing, $duplicate));
+        if (!empty($missing_skus)) {
+            echo '<br>' . esc_html__('Missing languages (first 5):', PWL_TEXT_DOMAIN) . ' ' . esc_html(implode(', ', $missing_skus));
+        }
+        if (!empty($duplicate_skus)) {
+            echo '<br>' . esc_html__('Duplicates (first 5):', PWL_TEXT_DOMAIN) . ' ' . esc_html(implode(', ', $duplicate_skus));
+        }
+        echo '</p></div>';
+    }
+
 }

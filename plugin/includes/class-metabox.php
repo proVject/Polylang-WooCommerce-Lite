@@ -13,6 +13,7 @@ final class Metabox
     public static function init(): void
     {
         add_action('add_meta_boxes', [__CLASS__, 'register_metabox']);
+        add_action('add_meta_boxes', [__CLASS__, 'remove_polylang_metabox'], 99);
         add_action('save_post_product', [__CLASS__, 'save_metabox'], 10, 2);
     }
 
@@ -24,8 +25,18 @@ final class Metabox
             [__CLASS__, 'render_metabox'],
             'product',
             'side',
-            'default'
+            'high'
         );
+    }
+
+    public static function remove_polylang_metabox(): void
+    {
+        if (!Utils::is_polylang_active()) {
+            return;
+        }
+
+        // Polylang default languages box (prevents empty autocomplete for products).
+        remove_meta_box('ml_box', 'product', 'side');
     }
 
     public static function render_metabox(\WP_Post $post): void
@@ -38,6 +49,10 @@ final class Metabox
         wp_nonce_field(self::NONCE_ACTION, self::NONCE_NAME);
 
         $languages = Utils::get_languages();
+        if (empty($languages)) {
+            echo esc_html__('No Polylang languages found.', PWL_TEXT_DOMAIN);
+            return;
+        }
         $current_lang = pll_get_post_language($post->ID, 'slug');
         $translations = pll_get_post_translations($post->ID);
 
@@ -57,9 +72,12 @@ final class Metabox
             );
         }
         echo '</select>';
+        echo '<p style="margin-top:6px;opacity:.7;">' . esc_html__('If this list is empty, Polylang languages are not configured.', PWL_TEXT_DOMAIN) . '</p>';
 
         echo '<hr />';
         echo '<p><strong>' . esc_html__('Translations', PWL_TEXT_DOMAIN) . '</strong></p>';
+        echo '<p><label for="pwl_translation_filter">' . esc_html__('Filter translations (name or SKU)', PWL_TEXT_DOMAIN) . '</label></p>';
+        echo '<input type="text" id="pwl_translation_filter" class="widefat" placeholder="' . esc_attr__('Type to filter...', PWL_TEXT_DOMAIN) . '" />';
 
         foreach ($languages as $lang) {
             $label = Utils::get_language_label($lang);
@@ -67,17 +85,30 @@ final class Metabox
             $is_current = ($lang === $current_lang);
 
             echo '<p>' . esc_html($label) . '</p>';
-            echo '<select name="pwl_translation[' . esc_attr($lang) . ']" class="widefat" ' . disabled($is_current, true, false) . '>';
+            echo '<select name="pwl_translation[' . esc_attr($lang) . ']" class="widefat pwl-translation-select" data-lang="' . esc_attr($lang) . '" ' . disabled($is_current, true, false) . '>';
             echo '<option value="0">' . esc_html__('— None —', PWL_TEXT_DOMAIN) . '</option>';
 
             $products = Utils::get_products_for_language($lang);
             foreach ($products as $product) {
                 $title = get_the_title($product->ID);
+                $sku = '';
+                if (function_exists('wc_get_product')) {
+                    $wc_product = wc_get_product($product->ID);
+                    if ($wc_product) {
+                        $sku = (string) $wc_product->get_sku();
+                    }
+                }
+                $label_text = $title;
+                if ($sku !== '') {
+                    $label_text .= ' (' . $sku . ')';
+                }
                 printf(
-                    '<option value="%1$d" %2$s>%3$s</option>',
+                    '<option value="%1$d" %2$s data-title="%4$s" data-sku="%5$s">%3$s</option>',
                     (int) $product->ID,
                     selected($selected, (int) $product->ID, false),
-                    esc_html($title)
+                    esc_html($label_text),
+                    esc_attr(mb_strtolower($title)),
+                    esc_attr(mb_strtolower($sku))
                 );
             }
 
@@ -88,6 +119,8 @@ final class Metabox
         echo '<p><button type="button" class="button" id="pwl_unlink_btn">' . esc_html__('Unlink translations', PWL_TEXT_DOMAIN) . '</button></p>';
         echo '<script>';
         echo 'document.getElementById("pwl_unlink_btn").addEventListener("click",function(){document.getElementById("pwl_unlink").value="1";});';
+        echo 'var pwlFilter=document.getElementById("pwl_translation_filter");';
+        echo 'if(pwlFilter){pwlFilter.addEventListener("input",function(){var q=pwlFilter.value.toLowerCase();document.querySelectorAll(".pwl-translation-select option").forEach(function(opt){if(opt.value==="0"){return;}var t=(opt.dataset.title||"");var s=(opt.dataset.sku||"");opt.hidden= q && (t.indexOf(q)===-1 && s.indexOf(q)===-1);});});}';
         echo '</script>';
     }
 

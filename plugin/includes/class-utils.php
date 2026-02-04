@@ -85,7 +85,7 @@ final class Utils
 
     public static function get_language_label(string $slug): string
     {
-        if (!self::is_polylang_active()) {
+        if (!self::is_polylang_active() || !function_exists('pll_get_language')) {
             return $slug;
         }
 
@@ -129,6 +129,7 @@ final class Utils
             'posts_per_page' => $limit,
             'orderby' => 'title',
             'order' => 'ASC',
+            'suppress_filters' => true,
             'tax_query' => [
                 [
                     'taxonomy' => self::LANGUAGE_TAXONOMY,

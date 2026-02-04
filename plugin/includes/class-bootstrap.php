@@ -20,6 +20,8 @@ final class Bootstrap
             return;
         }
 
+        Sync::init();
+
         if (is_admin()) {
             Admin::init();
             Import::init();
