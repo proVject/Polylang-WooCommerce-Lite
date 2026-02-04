@@ -1,93 +1,100 @@
 # Polylang WooCommerce Lite
 
-MVP plugin to add Polylang language behavior to WooCommerce Products, similar to Pages/Posts.
+Політично простий, але практичний плагін, який додає поведінку Polylang для WooCommerce Products так само, як для Pages/Posts: фільтри в адмінці, коректний імпорт мов, ручне лінкування та автоматичне лінкування по SKU.
 
-**Features**
-- Products list language filter works (All/DE/EN/etc).
-- CSV import supports an optional `language` column.
-- Auto-link translations by SKU after import (all available languages by default).
-- Sync selected fields across translations on product update.
-- Product edit meta box to change language and link translations.
-- Products list “Languages” column.
-- CSV export includes `language` column.
+## Мета
+Зробити Products мовними за правилами Polylang і прибрати типові проблеми:
+- у списку продуктів фільтр мов працює неправильно
+- імпорт не враховує мову або ламає SKU
+- переклади складно лінкувати вручну
 
-**Requirements**
-- WordPress 6.0+
-- WooCommerce 8+
-- Polylang
-- PHP 8.1+
+## Основний функціонал
+- Робочий мовний фільтр у списку продуктів (All / EN / UK / DE тощо).
+- CSV імпорт з колонкою `language` і чітким fallback:
+  - `language` в CSV → використовується
+  - інакше — поточна мова адмінки Polylang
+  - інакше — default мова Polylang
+- Автолінкування перекладів по SKU після імпорту.
+- Експорт CSV із колонкою `language`.
+- Метабокс для зміни мови продукту та ручного лінкування перекладів.
+- Колонка “Languages” у списку продуктів.
+- Автоматична синхронізація вибраних полів між перекладами після оновлення продукту.
 
-**Repository Structure**
-- `plugin/` plugin source
-- `dev/` Docker dev environment
-- `dev/logs/` WP debug log output
+## Які кейси вже враховано
+- Однаковий SKU у різних мовах.
+- Імпорт без `language` колонки.
+- Імпорт з `language`, включно з нормалізацією `de_DE`, `en_US`, `ua → uk`.
+- Імпорт з `Update existing`: оновлює тільки продукт тієї ж мови.
+- Імпорт без `Update existing`: не перезаписує продукт іншої мови.
+- Продукти завжди мають рівно одну мову.
+- Варіації (`product_variation`) ігноруються.
+- При видаленні продукту — переклад відв’язується від інших.
 
-**Development (Docker)**
-1. From repo root, run:
-```sh
-docker compose -f dev/docker-compose.yml up
-```
-2. Open `http://localhost:8080` and complete WordPress setup.
-3. Install and activate WooCommerce and Polylang.
-4. Activate **Polylang WooCommerce Lite**.
+## Автолінкування після імпорту
+- Після кожного імпорту виконується linking pass по SKU.
+- Якщо для одного SKU є по одному продукту на мову, вони лінкуються.
+- Якщо в мові є дублікати — лінкування пропускається, показується попередження.
+- Якщо бракує хоча б однієї мови — лінкування пропускається.
+- Після імпорту з’являється admin notice зі статистикою лінкування.
 
-**Debug Logs**
-- WP debug log file is mounted to `dev/logs/pwl-debug.log`.
+## Синхронізація між перекладами
+Після оновлення продукту синхронізуються лише визначені поля:
+- SKU: `_sku`
+- Ціни: `_regular_price`, `_sale_price`, `_price`
+- Управління складом: `_manage_stock`, `_stock`, `_stock_status`, `_backorders`, `_low_stock_amount`
+- Доставка/логістика: `_weight`, `_length`, `_width`, `_height`
+- Shipping class: `product_shipping_class`
+- Tax status/class: `_tax_status`, `_tax_class`
+- Catalog visibility — увімкнено за замовчуванням
+- Featured/Status — опційно
 
-**Import Language Column**
-Use WooCommerce Products > Import and map an optional `language` column.
-- Accepted: `de`, `en`, `de_DE`, `en_US` (normalized to `de`/`en`).
-- If empty, uses current Polylang admin language.
-- If not available, uses default Polylang language.
-
-**Recommended Import Workflow (Auto-Link by SKU)**
-1. Import each language CSV with `language=xx` and **Update existing** unchecked.
-2. The plugin links translations by matching SKU after each import.
-
-Rules:
-- Linking only happens when there is exactly one DE and one EN product for a SKU.
-- If duplicates exist in the same language, linking is skipped for that SKU.
-- If one language is missing, linking is skipped for that SKU.
-- Admin notice after import shows counts and first 5 SKUs for missing/duplicate cases.
-
-**Export Language Column**
-WooCommerce Product Export includes a `language` column that outputs Polylang language slug.
-
-**Sync Behavior (On Product Update)**
-When one product is updated, linked translations are synced for specific fields:
-
-Identity & продаж:
-- `_sku`
-- `_regular_price`, `_sale_price`, `_price`
-- `_manage_stock`, `_stock`, `_stock_status`, `_backorders`, `_low_stock_amount`
-
-Delivery/логістика:
-- `_weight`, `_length`, `_width`, `_height`
-- `product_shipping_class` term
-- `_tax_status`, `_tax_class`
-
-Visibility/стан:
-- Catalog visibility is synced by default
-- Featured and Status are optional
-
-Enable optional sync:
+Увімкнути опційні поля:
 ```php
 add_filter('pwl_sync_catalog_visibility', '__return_true');
 add_filter('pwl_sync_featured', '__return_true');
 add_filter('pwl_sync_status', '__return_true');
 ```
 
-**Link Languages**
-Default link languages are all active Polylang languages. You can restrict:
+## Обмеження
+- Плагін не робить автоматичний переклад контенту.
+- Лінкування по SKU працює лише при наявності чітко визначених мов.
+
+## Вимоги
+- WordPress 6.0+
+- WooCommerce 8+
+- Polylang
+- PHP 8.1+
+
+## Розробка (Docker)
+1. З кореня репозиторію:
+```sh
+docker compose -f dev/docker-compose.yml up
+```
+2. Відкрити `http://localhost:8080` і завершити установку WordPress.
+3. Встановити та активувати WooCommerce і Polylang.
+4. Активувати **Polylang WooCommerce Lite**.
+
+## Логи
+- WP debug log: `dev/logs/pwl-debug.log`
+
+## Імпорт
+WooCommerce Products → Import, мапінг колонки `language` (необов’язково).
+
+Рекомендований флоу:
+1. Імпорт CSV EN (language=en, Update existing=NO).
+2. Імпорт CSV UK/DE (language=uk/de, Update existing=NO).
+3. Плагін автоматично лінкує переклади по SKU.
+
+## Експорт
+WooCommerce Product Export додає колонку `language` зі slug мови Polylang.
+
+## Налаштування мов для лінкування
+За замовчуванням — всі активні мови Polylang. Якщо потрібно обмежити:
 ```php
 add_filter('pwl_link_languages', function () {
     return ['en', 'uk'];
 });
 ```
 
-**Notes**
-- Each product always has exactly one language.
-- Variations are ignored by import/linking.
-
-**License**
+## Ліцензія
 GPL-2.0-or-later

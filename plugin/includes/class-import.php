@@ -311,6 +311,9 @@ final class Import
 
         Utils::log(sprintf('[PWL Import] Linking pass start | sku_count=%d', count(self::$import_registry)));
 
+        // Clear SKU cache to avoid stale results from earlier lookup during import.
+        self::$sku_ids_cache = [];
+
         $link_langs = self::get_link_languages();
         if (count($link_langs) < 2) {
             Utils::log('[PWL Import] Link languages not available, skip linking');
@@ -320,13 +323,18 @@ final class Import
         foreach (array_keys(self::$import_registry) as $sku) {
             $ids = self::get_product_ids_by_sku($sku);
             if (empty($ids)) {
+                Utils::log(sprintf('[PWL Import] Link skipped (no products by SKU) | sku=%s', $sku));
                 continue;
             }
 
             $by_lang = [];
             foreach ($ids as $id) {
                 $lang = pll_get_post_language((int) $id, 'slug');
-                if (is_string($lang) && $lang !== '' && in_array($lang, $link_langs, true)) {
+                if (!is_string($lang) || $lang === '') {
+                    Utils::log(sprintf('[PWL Import] Link inspect (no language) | sku=%s | product_id=%d', $sku, (int) $id));
+                    continue;
+                }
+                if (in_array($lang, $link_langs, true)) {
                     $by_lang[$lang][] = (int) $id;
                 }
             }
@@ -398,6 +406,7 @@ final class Import
             }
 
             if ($already_linked) {
+                Utils::log(sprintf('[PWL Import] Already linked | sku=%s', $sku));
                 continue;
             }
 
